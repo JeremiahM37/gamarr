@@ -146,8 +146,9 @@ func libraryPathFor(t *testing.T, m *Manager, sourceID string) string {
 }
 
 // A restart can lose the job update after the archive landed. Re-running
-// organize has to finish the job: otherwise every retry reports the same
-// failure and the only way out is deleting the archive by hand.
+// organize has to finish the job by replacing the archive from the download
+// that is still there: otherwise every retry reports the same failure and the
+// only way out is deleting the archive by hand.
 func TestOrganizeGameCompletesWhenTheArchiveIsAlreadyThere(t *testing.T) {
 	cfg := newTestConfig(t)
 	cfg.VaultArchiveEnabled = true
@@ -157,8 +158,8 @@ func TestOrganizeGameCompletesWhenTheArchiveIsAlreadyThere(t *testing.T) {
 	writeFileT(t, filepath.Join(content, "setup.exe"), []byte("installer"))
 	writeFileT(t, filepath.Join(content, "fg-01.bin"), []byte(strings.Repeat("payload", 512)))
 
-	// A real archive of this content, not a stand-in: the accept has to be
-	// distinguishable from any file happening to sit at that name.
+	// A real archive of this content, not a stand-in: the import has to
+	// replace that tar rather than mistake any file at the name for its own.
 	staged := filepath.Join(t.TempDir(), "staged.tar")
 	if err := fileops.Archive(content, staged, nil); err != nil {
 		t.Fatalf("build fixture archive: %v", err)
@@ -192,6 +193,129 @@ func TestOrganizeGameCompletesWhenTheArchiveIsAlreadyThere(t *testing.T) {
 		if call.deleteFiles {
 			t.Errorf("torrent %s was deleted with its data", call.hash)
 		}
+	}
+}
+
+// partialsIn lists abandoned archive partials in dir. The pattern hides them
+// behind a leading dot, so nothing short of a full listing can see the leak.
+func partialsIn(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".partial") {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+// A new release of a game already in the vault replaces the archive in place.
+// The earlier build can be larger than the new download's wanted set, which is
+// how a size check came to accept the old tar as this import: the job completed
+// and the sidecar named the new release while the old build stayed in the
+// library.
+func TestOrganizeGameReplacesAnExistingArchiveWithTheNewBuild(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.VaultArchiveEnabled = true
+	jobs := newTestJobs(t)
+
+	// A real archive of a larger tree, so an occupant that merely covers the
+	// new payload is what a size check would accept without writing anything.
+	oldSrc := filepath.Join(t.TempDir(), "Game")
+	writeFileT(t, filepath.Join(oldSrc, "setup.exe"), []byte(strings.Repeat("old build", 8192)))
+	dest := filepath.Join(cfg.GamesVaultPath, "Game.tar")
+	if err := fileops.Archive(oldSrc, dest, nil); err != nil {
+		t.Fatalf("build fixture archive: %v", err)
+	}
+	writeFileT(t, dest+".gamarr.json", []byte(`{"title":"Old Build"}`))
+
+	content := filepath.Join(t.TempDir(), "Game")
+	writeFileT(t, filepath.Join(content, "setup.exe"), []byte("new installer"))
+	fragment := strings.Repeat("deselected", 4096)
+	writeFileT(t, filepath.Join(content, "fg-02.bin.!qB"), []byte(fragment))
+
+	qm := newQbitMock(t)
+	qm.setFiles([]qbit.TorrentFile{
+		{Name: "Game/setup.exe", Size: int64(len("new installer")), Priority: 1},
+		{Name: "Game/fg-02.bin.!qB", Size: int64(len(fragment)), Priority: 0},
+	})
+	m := New(cfg, jobs, qm.client())
+	jobID := newJobID()
+	jobs.Set(jobID, map[string]interface{}{"status": "organizing", "error": nil})
+
+	m.organizeGame(jobID, &qbit.Torrent{Name: "God of War III Remastered", Hash: "h-replace", ContentPath: content}, "PC", "", true, 1)
+
+	job, _ := jobs.Get(jobID)
+	if status, _ := job["status"].(string); status != "completed" {
+		t.Fatalf("status = %q, want completed (job=%v)", status, job)
+	}
+	got := tarEntries(t, dest)
+	if got["setup.exe"] != "new installer" {
+		t.Errorf("archive holds %q, want the new build", got["setup.exe"])
+	}
+	if _, ok := got["fg-02.bin.!qB"]; ok {
+		t.Error("the deselected fragment was archived")
+	}
+
+	var meta map[string]interface{}
+	data, err := os.ReadFile(dest + ".gamarr.json")
+	if err != nil {
+		t.Fatalf("read sidecar: %v", err)
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		t.Fatalf("parse sidecar: %v", err)
+	}
+	if meta["title"] != "God of War III Remastered" {
+		t.Errorf("sidecar title = %v, want the new release", meta["title"])
+	}
+
+	if left := partialsIn(t, cfg.GamesVaultPath); len(left) > 0 {
+		t.Errorf("left temp archives behind: %v", left)
+	}
+}
+
+// A replacement that fails partway never touches the published archive. The
+// rename is the only step that replaces it, so the earlier build stays.
+func TestOrganizeGameFailedReplacementLeavesTheOldArchive(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.VaultArchiveEnabled = true
+	jobs := newTestJobs(t)
+
+	oldSrc := filepath.Join(t.TempDir(), "Game")
+	writeFileT(t, filepath.Join(oldSrc, "setup.exe"), []byte(strings.Repeat("old build", 8192)))
+	dest := filepath.Join(cfg.GamesVaultPath, "Game.tar")
+	if err := fileops.Archive(oldSrc, dest, nil); err != nil {
+		t.Fatalf("build fixture archive: %v", err)
+	}
+
+	// The new tree fails after the first entry is written, so the partial holds
+	// bytes by the time the archive gives up.
+	content := filepath.Join(t.TempDir(), "Game")
+	irregularTree(t, content)
+
+	qm := newQbitMock(t)
+	m := New(cfg, jobs, qm.client())
+	jobID := newJobID()
+	jobs.Set(jobID, map[string]interface{}{"status": "organizing", "error": nil})
+
+	m.organizeGame(jobID, &qbit.Torrent{Name: "Game", Hash: "h-replace-fail", ContentPath: content}, "PC", "", true, 1)
+
+	job, _ := jobs.Get(jobID)
+	if status, _ := job["status"].(string); status != "error" {
+		t.Errorf("status = %q, want error (job=%v)", status, job)
+	}
+	if got := tarEntries(t, dest)["setup.exe"]; got != strings.Repeat("old build", 8192) {
+		t.Errorf("archive no longer holds the old build (len %d)", len(got))
+	}
+	if m.Jobs().LibraryHasSourceID("torrent:h-replace-fail") {
+		t.Error("filed a library row for an import that failed")
+	}
+	if left := partialsIn(t, cfg.GamesVaultPath); len(left) > 0 {
+		t.Errorf("left temp archives behind: %v", left)
 	}
 }
 
@@ -290,11 +414,9 @@ func TestArchiveImportKeepsTheDownloadWhenVerifyFails(t *testing.T) {
 	}
 }
 
-// The state a library is in after its first run: the vault already holds an
-// archive, so a re-grab lands on the accept rather than on a fresh write. The
-// occupant is only known to be large enough to be this game, which cannot tell
-// this build from another, so a newer download must not be dropped against an
-// older build sitting at the same name.
+// A re-grab replaces the archive rather than adopting the occupant. With no
+// file list the import cannot verify what it wrote, so under move it has to
+// keep the download: an unverified archive is not proof the build is stored.
 func TestArchiveAlreadyInVaultKeepsTheDownload(t *testing.T) {
 	cfg := newTestConfig(t)
 	cfg.VaultArchiveEnabled = true
@@ -449,47 +571,34 @@ func TestOrganizeGameReportsTheOccupantNotTheArchiveName(t *testing.T) {
 	}
 }
 
-// An occupant that cannot be an archive of this content is not this import.
-// Accepting one reports a game as stored that was never stored, and the library
-// row is what a release decision is read from.
-func TestOrganizeGameRefusesAnOccupantThatIsNotTheArchive(t *testing.T) {
-	cases := map[string]func(t *testing.T, vault string) string{
-		"a file too small to hold the source": func(t *testing.T, vault string) string {
-			p := filepath.Join(vault, "Game.tar")
-			writeFileT(t, p, []byte("not really an archive"))
-			return p
-		},
-		"a folder from an earlier unarchived import": func(t *testing.T, vault string) string {
-			p := filepath.Join(vault, "Game")
-			writeFileT(t, filepath.Join(p, "setup.exe"), []byte("old"))
-			return p
-		},
+// A folder from an earlier unarchived import is the same game in the other
+// layout, not this import's destination: writing the tar beside it stores the
+// game twice at full size.
+func TestOrganizeGameRefusesAFolderFromAnUnarchivedImport(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.VaultArchiveEnabled = true
+	jobs := newTestJobs(t)
+	writeFileT(t, filepath.Join(cfg.GamesVaultPath, "Game", "setup.exe"), []byte("old"))
+
+	content := filepath.Join(t.TempDir(), "Game")
+	writeFileT(t, filepath.Join(content, "setup.exe"), []byte(strings.Repeat("installer", 4096)))
+
+	qm := newQbitMock(t)
+	m := New(cfg, jobs, qm.client())
+	jobID := newJobID()
+	jobs.Set(jobID, map[string]interface{}{"status": "organizing", "error": nil})
+
+	m.organizeGame(jobID, &qbit.Torrent{Name: "Game", Hash: "hx", ContentPath: content}, "PC", "", true, 1)
+
+	job, _ := jobs.Get(jobID)
+	if status, _ := job["status"].(string); status != "error" {
+		t.Errorf("status = %q, want error (job=%v)", status, job)
 	}
-	for name, seed := range cases {
-		t.Run(name, func(t *testing.T) {
-			cfg := newTestConfig(t)
-			cfg.VaultArchiveEnabled = true
-			jobs := newTestJobs(t)
-			seed(t, cfg.GamesVaultPath)
-
-			content := filepath.Join(t.TempDir(), "Game")
-			writeFileT(t, filepath.Join(content, "setup.exe"), []byte(strings.Repeat("installer", 4096)))
-
-			qm := newQbitMock(t)
-			m := New(cfg, jobs, qm.client())
-			jobID := newJobID()
-			jobs.Set(jobID, map[string]interface{}{"status": "organizing", "error": nil})
-
-			m.organizeGame(jobID, &qbit.Torrent{Name: "Game", Hash: "hx", ContentPath: content}, "PC", "", true, 1)
-
-			job, _ := jobs.Get(jobID)
-			if status, _ := job["status"].(string); status != "error" {
-				t.Errorf("status = %q, want error (job=%v)", status, job)
-			}
-			if m.Jobs().LibraryHasSourceID("torrent:hx") {
-				t.Error("filed a library row for content that was never stored")
-			}
-		})
+	if m.Jobs().LibraryHasSourceID("torrent:hx") {
+		t.Error("filed a library row for content that was never stored")
+	}
+	if pathExists(filepath.Join(cfg.GamesVaultPath, "Game.tar")) {
+		t.Error("stored the same game a second time, as an archive beside the folder")
 	}
 }
 
@@ -556,9 +665,9 @@ func TestOrganizeNZBKeepsStagingWhenArchiveFails(t *testing.T) {
 	}
 }
 
-// The usenet path takes the same occupancy decision as the torrent path. Without
-// it, fileops.Archive refuses instead, which turns a lost job update into a
-// permanent failure rather than a finished import.
+// The usenet path takes the same decision as the torrent path: an archive
+// already at the destination is replaced, so a lost job update finishes the
+// import instead of turning it into a permanent failure.
 func TestOrganizeNZBCompletesWhenTheArchiveIsAlreadyThere(t *testing.T) {
 	cfg := newTestConfig(t)
 	cfg.VaultArchiveEnabled = true
@@ -590,10 +699,9 @@ func TestOrganizeNZBCompletesWhenTheArchiveIsAlreadyThere(t *testing.T) {
 	}
 }
 
-// The reject half of that same decision. An occupant that cannot be an archive
-// of this download must not be reported as this download: a completed job plus a
-// library row is exactly what a release decision is read from.
-func TestOrganizeNZBRefusesAnOccupantThatIsNotTheArchive(t *testing.T) {
+// The Usenet path replaces an earlier build the same way. A leftover that a
+// size check would have refused is exactly what an atomic replace is for.
+func TestOrganizeNZBReplacesAnExistingArchive(t *testing.T) {
 	cfg := newTestConfig(t)
 	cfg.VaultArchiveEnabled = true
 	m := New(cfg, newTestJobs(t), nil)
@@ -602,20 +710,26 @@ func TestOrganizeNZBRefusesAnOccupantThatIsNotTheArchive(t *testing.T) {
 
 	storage := filepath.Join(t.TempDir(), "PC Game")
 	writeFileT(t, filepath.Join(storage, "setup.exe"), []byte(strings.Repeat("installer", 4096)))
-	occupant := filepath.Join(cfg.GamesVaultPath, "PC Game.tar")
-	writeFileT(t, occupant, []byte("tiny"))
+	dest := filepath.Join(cfg.GamesVaultPath, "PC Game.tar")
+	writeFileT(t, dest, []byte("a leftover too short to be an archive of this download"))
 
 	m.organizeNZBDownload(jobID, storage, "PC Game", "PC", "", true)
 
 	job, _ := m.Jobs().Get(jobID)
-	if status, _ := job["status"].(string); status != "error" {
-		t.Errorf("status = %q, want error (job=%v)", status, job)
+	if status, _ := job["status"].(string); status != "completed" {
+		t.Fatalf("status = %q, want completed (job=%v)", status, job)
 	}
-	if m.Jobs().LibraryHasSourceID("nzb:" + occupant) {
-		t.Error("filed a library row for content that was never stored")
+	if got := tarEntries(t, dest)["setup.exe"]; got != strings.Repeat("installer", 4096) {
+		t.Errorf("archive holds %d bytes, want the new build", len(got))
+	}
+	if !m.Jobs().LibraryHasSourceID("nzb:" + dest) {
+		t.Error("the replaced archive was not tracked in the library")
 	}
 	if !pathExists(filepath.Join(storage, "setup.exe")) {
 		t.Error("the download was not left in place")
+	}
+	if left := partialsIn(t, cfg.GamesVaultPath); len(left) > 0 {
+		t.Errorf("left temp archives behind: %v", left)
 	}
 }
 
@@ -742,50 +856,6 @@ func TestOrganizeGameArchivesOnlyPriorityWantedFiles(t *testing.T) {
 	}
 }
 
-// Crash-recovery face: a restart after publishing must complete the import,
-// and the accept has to measure the wanted subset, not the whole tree - the
-// deselected fragment on disk is not part of what the tar stands in for.
-func TestOrganizeGameAcceptsAnOccupiedSubsetTar(t *testing.T) {
-	cfg := newTestConfig(t)
-	cfg.VaultArchiveEnabled = true
-	jobs := newTestJobs(t)
-
-	content := filepath.Join(t.TempDir(), "Filtered Game")
-	writeFileT(t, filepath.Join(content, "setup.exe"), []byte("installer"))
-	writeFileT(t, filepath.Join(content, "fg-01.bin"), []byte("payload"))
-	// A multi-megabyte deselected fragment: big enough that an occupancy check
-	// against the WHOLE tree would refuse the published subset tar.
-	fragment := make([]byte, 5*1024*1024)
-	writeFileT(t, filepath.Join(content, "fg-02.bin.!qB"), fragment)
-
-	// The tar of the wanted subset, already published by a crashed attempt.
-	staged := filepath.Join(t.TempDir(), "staged")
-	writeFileT(t, filepath.Join(staged, "setup.exe"), []byte("installer"))
-	writeFileT(t, filepath.Join(staged, "fg-01.bin"), []byte("payload"))
-	published := filepath.Join(cfg.GamesVaultPath, "Filtered Game.tar")
-	if err := fileops.Archive(staged, published, nil); err != nil {
-		t.Fatalf("build the crashed attempt's tar: %v", err)
-	}
-
-	qm := newQbitMock(t)
-	qm.setFiles([]qbit.TorrentFile{
-		{Name: "Filtered Game/setup.exe", Size: int64(len("installer")), Priority: 1},
-		{Name: "Filtered Game/fg-01.bin", Size: int64(len("payload")), Priority: 1},
-		{Name: "Filtered Game/fg-02.bin.!qB", Size: int64(len(fragment)), Priority: 0},
-	})
-	m := New(cfg, jobs, qm.client())
-	jobID := newJobID()
-	jobs.Set(jobID, map[string]interface{}{"status": "organizing", "error": nil})
-
-	torrent := &qbit.Torrent{Name: "Filtered Game", Hash: "occ1", ContentPath: content}
-	m.organizeGame(jobID, torrent, "PC", "", true, 1)
-
-	job := waitJobStatus(t, jobs, jobID, "completed", minPollTimeout)
-	if detail, _ := job["detail"].(string); detail != "Copied to GameVault" {
-		t.Errorf("detail = %q, want the occupancy accept's copy", detail)
-	}
-}
-
 // The recorded set describes the archive only: a plain folder import writes no
 // tar, so its sidecar must not carry wanted paths that point at nothing.
 func TestFolderImportSidecarRecordsNoWantedSet(t *testing.T) {
@@ -864,10 +934,9 @@ func TestOccupiedVaultRefusalCarriesNoRetryHint(t *testing.T) {
 	content := filepath.Join(t.TempDir(), "Filtered Game")
 	writeFileT(t, filepath.Join(content, "setup.exe"), []byte("installer"))
 
-	// A short occupant: too small to stand in for the source, so the import
-	// refuses rather than accepting it as done.
-	published := filepath.Join(cfg.GamesVaultPath, "Filtered Game.tar")
-	writeFileT(t, published, []byte("tiny"))
+	// A folder from the other layout: the import refuses rather than storing
+	// the game a second time as an archive beside it.
+	writeFileT(t, filepath.Join(cfg.GamesVaultPath, "Filtered Game", "setup.exe"), []byte("old"))
 
 	qm := newQbitMock(t)
 	qm.setFiles([]qbit.TorrentFile{
@@ -931,7 +1000,7 @@ func TestOccupiedVaultRefusalReplacesTheInProgressDetail(t *testing.T) {
 
 	content := filepath.Join(t.TempDir(), "Stale Detail Game")
 	writeFileT(t, filepath.Join(content, "setup.exe"), []byte("installer"))
-	writeFileT(t, filepath.Join(cfg.GamesVaultPath, "Stale Detail Game.tar"), []byte("tiny"))
+	writeFileT(t, filepath.Join(cfg.GamesVaultPath, "Stale Detail Game", "setup.exe"), []byte("old"))
 
 	qm := newQbitMock(t)
 	qm.setFiles([]qbit.TorrentFile{

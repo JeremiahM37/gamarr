@@ -672,6 +672,39 @@ func TestArchiveRefusesAnOccupiedVault(t *testing.T) {
 	})
 }
 
+// A re-import of the same game publishes over the earlier build. The rename is
+// the publish step, so the old archive stays readable until the new tar is
+// complete: a failure before it leaves the previous build in place.
+func TestArchiveReplaceOverwritesTheArchive(t *testing.T) {
+	root := t.TempDir()
+	vault := filepath.Join(root, "vault")
+	src := filepath.Join(root, "src", "Game")
+	writeFile(t, filepath.Join(src, "setup.exe"), "OLD BUILD")
+
+	dest := ArchiveDest(filepath.Join(vault, "Game"))
+	if err := Archive(src, dest, nil); err != nil {
+		t.Fatalf("seed archive: %v", err)
+	}
+
+	writeFile(t, filepath.Join(src, "setup.exe"), "NEW BUILD")
+	if err := ArchiveReplace(src, dest, nil); err != nil {
+		t.Fatalf("ArchiveReplace: %v", err)
+	}
+	if got := readTar(t, dest)["setup.exe"]; got != "NEW BUILD" {
+		t.Errorf("archive holds %q, want the new build", got)
+	}
+	if names := vaultEntries(t, vault); len(names) != 1 || names[0] != "Game.tar" {
+		t.Errorf("vault holds %v, want just the archive", names)
+	}
+
+	// The plain name belongs to the other layout; writing the tar beside it
+	// stores the same game twice at full size.
+	writeFile(t, filepath.Join(vault, "Game", "setup.exe"), "OLD")
+	if err := ArchiveReplace(src, dest, nil); err == nil {
+		t.Error("ArchiveReplace = nil, want a refusal when the un-suffixed name is occupied")
+	}
+}
+
 // Two flows can resolve to one vault name: a torrent and an NZB of the same
 // game, or a re-grab. Exactly one may publish, and what it publishes has to be
 // one source in full rather than a splice of both.
