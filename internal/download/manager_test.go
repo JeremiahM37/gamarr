@@ -1619,9 +1619,9 @@ func TestImportRetriesWhenTheClientMovesThePayloadMidWalk(t *testing.T) {
 
 	// First attempt reads the staging tree; the move takes the tree away under
 	// it and the error surfaces as a mismatch, not an ENOENT.
-	realArchive := archive
+	realArchive := archiveReplace
 	attempts := 0
-	archive = func(src, dest string, wanted fileops.WantedFiles) error {
+	archiveReplace = func(src, dest string, wanted fileops.WantedFiles) error {
 		attempts++
 		if attempts == 1 {
 			os.RemoveAll(src)
@@ -1629,7 +1629,7 @@ func TestImportRetriesWhenTheClientMovesThePayloadMidWalk(t *testing.T) {
 		}
 		return realArchive(src, dest, wanted)
 	}
-	t.Cleanup(func() { archive = realArchive })
+	t.Cleanup(func() { archiveReplace = realArchive })
 
 	m.importFinishedTorrent("job watch", jobID, qbit.Torrent{
 		Name: "The Witcher 3 [FitGirl Repack]", Hash: "w3-hash", Progress: 1.0,

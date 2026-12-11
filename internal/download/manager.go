@@ -1359,11 +1359,12 @@ func (m *Manager) organizeGame(jobID string, torrent *qbit.Torrent, platf, platS
 func (m *Manager) importToVault(src string, wanted fileops.WantedFiles, selectionKnown bool) (dest string, mode fileops.Mode, archived bool, err error) {
 	base := filepath.Join(m.cfg.GamesVaultPath, sanitizeFilename(filepath.Base(src)))
 	defer lockDest(base)()
+	archiveImport := m.vaultArchiveEnabled() && fileops.Archivable(src)
 
 	// Occupancy is decided before either branch, and both take the same answer.
 	// Deciding it per branch is how the archive path came to refuse a duplicate
 	// while the plain path stored the same game a second time beside it.
-	if occ, done, occupied := acceptOccupiedVault(base, src, wanted); occupied {
+	if occ, done, occupied := acceptOccupiedVault(base, src, wanted, archiveImport); occupied {
 		if done {
 			// Copy however the import is configured. The occupant is only known
 			// to be big enough to be an archive of src, which cannot tell this
@@ -1374,9 +1375,9 @@ func (m *Manager) importToVault(src string, wanted fileops.WantedFiles, selectio
 		return occ, fileops.ModeCopy, false, fmt.Errorf("%w: %s", fileops.ErrDestinationOccupied, occ)
 	}
 
-	if m.vaultArchiveEnabled() && fileops.Archivable(src) {
+	if archiveImport {
 		dest := fileops.ArchiveDest(base)
-		if err := archive(src, dest, wanted); err != nil {
+		if err := archiveReplace(src, dest, wanted); err != nil {
 			slog.Error("vault archive failed, download left in place",
 				"src", sanitizeLog(src), "dest", sanitizeLog(dest), "error", err)
 			return dest, fileops.ModeCopy, false, err
@@ -1400,8 +1401,9 @@ func (m *Manager) importToVault(src string, wanted fileops.WantedFiles, selectio
 // only caller runs it on an archive Archive has just written successfully.
 var verifyArchive = fileops.VerifyArchive
 
-// archive indirects fileops.Archive so a test can fail the import mid-walk.
-var archive = fileops.Archive
+// archiveReplace indirects fileops.ArchiveReplace so a test can fail the import
+// mid-walk.
+var archiveReplace = fileops.ArchiveReplace
 
 // fileImport indirects fileops.Import so a test can fail the ROM arm's import.
 var fileImport = fileops.Import
@@ -1503,17 +1505,25 @@ func (m *Manager) wantedFiles(torrent *qbit.Torrent) (fileops.WantedFiles, bool)
 // for an import of src: the occupant, whether the import counts as already done,
 // and whether anything was there at all.
 //
-// It returns the path that EXISTS, never the one this import would have written.
-// A library row aimed at a path nothing wrote reads as a stored game to whatever
-// releases download copies, so the two must not be confused.
+// When occupied, dest is the path that EXISTS, never the one this import would
+// have written. A library row aimed at a path nothing wrote reads as a stored
+// game to whatever releases download copies, so the two must not be confused.
 //
 // An occupant only counts as this import when it could be an archive of src.
 // "Something is at this name" also covers a stale archive of another build, a
 // truncated leftover and a hand-placed file, and accepting those reports content
 // as stored that was never stored.
-func acceptOccupiedVault(base, src string, wanted fileops.WantedFiles) (dest string, done, occupied bool) {
+//
+// replacingArchive says this import writes the archive at base, so an archive
+// already at that name is the file it publishes over rather than an occupant to
+// adopt. A folder or plain file at the un-suffixed name is still a duplicate
+// decision: it is the other layout holding the same game.
+func acceptOccupiedVault(base, src string, wanted fileops.WantedFiles, replacingArchive bool) (dest string, done, occupied bool) {
 	occ, exists := fileops.VaultOccupied(base)
 	if !exists {
+		return "", false, false
+	}
+	if replacingArchive && occ == fileops.ArchiveDest(base) {
 		return "", false, false
 	}
 	if fileops.ArchiveHolds(occ, src, wanted) {
