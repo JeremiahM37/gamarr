@@ -173,12 +173,24 @@ type importCheck struct {
 // was chosen, as a failed job — and the usual cause (a compose file that mounts
 // the download directory and the library as two separate volumes) looks like a
 // Gamarr bug rather than a layout to fix.
+//
+// ?mode= asks about a mode other than the stored one. Settings sends the mode
+// just picked, because its save may not have landed yet: answered from the
+// stored mode, the check reported "move" and the verdict never appeared.
 func (s *Server) handleImportCheck(w http.ResponseWriter, r *http.Request) {
 	mode := fileops.ModeMove
 	if settings := s.mgr.LoadSettings(); settings != nil {
 		if parsed, err := fileops.ParseMode(settings.ImportMode); err == nil {
 			mode = parsed
 		}
+	}
+	if q := r.URL.Query().Get("mode"); q != "" {
+		parsed, err := fileops.ParseMode(q)
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
+		mode = parsed
 	}
 
 	resp := map[string]interface{}{

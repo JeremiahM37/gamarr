@@ -67,6 +67,36 @@ def test_hardlink_check_verifies_a_working_layout(ui):
     _select_mode(page, "move")
 
 
+def test_hardlink_verdict_does_not_wait_for_the_save(ui):
+    """Picking hardlink saves the setting and asks for the verdict at once. The
+    check used to answer from the saved mode, so when it beat the save it saw
+    "move", sent no checks, and the verdict never appeared (main CI, 7cc38b6).
+    The save is held here until the verdict is in, so the check always wins."""
+    page = ui["page"]
+    _open_settings(page, ui["base"])
+
+    held = []
+
+    def hold_save(route):
+        if route.request.method == "PUT":
+            held.append(route)
+        else:
+            route.continue_()
+
+    page.route("**/api/settings", hold_save)
+    try:
+        page.locator("#setting-import-mode").select_option("hardlink")
+        expect(page.locator("#hardlink-check")).to_have_attribute(
+            "data-status", "ok", timeout=SLOW_MS)
+    finally:
+        for route in held:
+            route.continue_()
+        page.unroute("**/api/settings", hold_save)
+
+    # Leave the shared instance on the default for the rest of the suite.
+    _select_mode(page, "move")
+
+
 def test_no_check_for_modes_that_cannot_hit_a_boundary(ui):
     """Only hardlink imports can fail on a mount boundary, so only hardlink
     gets a verdict — an empty status for the rest, not a stale one."""

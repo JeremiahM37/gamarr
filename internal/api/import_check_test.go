@@ -138,3 +138,34 @@ func TestImportCheckReportsUnmountedDownloadDir(t *testing.T) {
 		t.Errorf("error %q should point at the missing mount", msg)
 	}
 }
+
+// Settings asks about the mode just picked while its save may still be on the
+// way. Answered from the stored mode, a check that beat the save reported
+// "move" with no checks, and the hardlink verdict never appeared.
+func TestImportCheckAnswersForTheRequestedMode(t *testing.T) {
+	env := newTestEnv(t, func(c *config.Config) {
+		c.ImportMode = fileops.ModeMove
+		c.QBSavePath = t.TempDir()
+		c.GamesVaultPath = t.TempDir()
+		c.GamesRomsPath = t.TempDir()
+	})
+
+	rr := env.do("GET", "/api/settings/import-check?mode=hardlink", "")
+	wantStatus(t, rr, 200)
+	body := decodeMap(t, rr)
+	if body["import_mode"] != "hardlink" || body["applies"] != true {
+		t.Errorf("import_mode/applies = %v/%v, want hardlink/true", body["import_mode"], body["applies"])
+	}
+	checks := checksFrom(t, body)
+	if len(checks) != 2 {
+		t.Fatalf("got %d checks, want one per library directory", len(checks))
+	}
+	for _, c := range checks {
+		if c["ok"] != true {
+			t.Errorf("check %v failed unexpectedly", c)
+		}
+	}
+
+	rr = env.do("GET", "/api/settings/import-check?mode=sideways", "")
+	wantStatus(t, rr, 400)
+}
