@@ -1370,7 +1370,8 @@ function SettingsTab({
       return;
     }
     try {
-      setCheck(await call<ImportCheck>("/api/settings/import-check"));
+      // Ask about the mode just picked: its save may not have landed yet.
+      setCheck(await call<ImportCheck>(`/api/settings/import-check?mode=${encodeURIComponent(mode)}`));
     } catch {
       setCheck({
         checks: [{ ok: false, error: "Could not check import mode" }],

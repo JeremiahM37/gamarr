@@ -10165,7 +10165,7 @@ function ue({ call: e, toast: t }) {
 			return;
 		}
 		try {
-			b(await e("/api/settings/import-check"));
+			b(await e(`/api/settings/import-check?mode=${encodeURIComponent(t)}`));
 		} catch {
 			b({ checks: [{
 				ok: !1,
