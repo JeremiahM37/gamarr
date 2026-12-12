@@ -1,9 +1,11 @@
 package search
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"gamarr/internal/sources"
@@ -118,6 +120,11 @@ func TestSearchMinerva_ParsesResults(t *testing.T) {
 	})
 	var hits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rom" {
+			// The Europe entry carries no inline magnet.
+			_, _ = fmt.Fprintf(w, minervaROMJSON, r.URL.Query().Get("id"), "0")
+			return
+		}
 		hits++
 		if !strings.Contains(r.URL.Path, "/browse/./No-Intro/") {
 			t.Errorf("path = %q, want a browse listing", r.URL.Path)
@@ -227,6 +234,10 @@ func TestSearchMinerva_CapsAt20(t *testing.T) {
 		html += `<div class="entry" data-name="game (usa).zip"><a href="/rom?id=` + itoaForTest(i) + `">Game (USA).zip</a><span>1 MB</span></div>`
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rom" {
+			_, _ = fmt.Fprintf(w, minervaROMJSON, r.URL.Query().Get("id"), "0")
+			return
+		}
 		_, _ = w.Write([]byte(html))
 	}))
 	t.Cleanup(srv.Close)
@@ -298,5 +309,166 @@ func TestIsMinervaArchiveDownload(t *testing.T) {
 	}
 	if IsMinervaArchiveDownload("", "", "") {
 		t.Error("empty input must not be treated as a Minerva archive")
+	}
+}
+
+// minervaROMButtonListing is the browse listing as Minerva serves it since
+// December 2026, recorded from the GameCube (Redump NKit RVZ) page: an entry's
+// button names only its ROM id, and the page asks /rom?id=N&format=json for
+// the magnet when it is clicked. The ROM ids are placeholders.
+const minervaROMButtonListing = `<div class="entry" data-name="007 - agent im kreuzfeuer (germany).zip">
+                    
+                        <a href="/rom?id=9100001" draggable="false">007 - Agent im Kreuzfeuer (Germany).zip</a>
+                        <span>1.07 GB</span>
+                    
+                    <span style="text-align: right; display: flex; justify-content: flex-end; align-items: center; gap: 6px;">
+                        
+                        
+                            
+                                <a href="/rom?id=9100001" class="magnet-link-btn" data-rom-id="9100001" data-m="0" draggable="false" title="Download this file">&#129522;</a>
+                            
+                        
+                    </span>
+                </div>
+            
+                <div class="entry" data-name="007 - agent under fire (europe).zip">
+                    
+                        <a href="/rom?id=9100002" draggable="false">007 - Agent Under Fire (Europe).zip</a>
+                        <span>1.08 GB</span>
+                    
+                    <span style="text-align: right; display: flex; justify-content: flex-end; align-items: center; gap: 6px;">
+                        
+                        
+                            
+                                <a href="/rom?id=9100002" class="magnet-link-btn" data-rom-id="9100002" data-m="1" draggable="false" title="Download this file">&#129522;</a>
+                            
+                        
+                    </span>
+                </div>
+            
+                <div class="entry" data-name="007 - agent under fire (usa).zip">
+                    
+                        <a href="/rom?id=9100003" draggable="false">007 - Agent Under Fire (USA).zip</a>
+                        <span>1.11 GB</span>
+                    
+                    <span style="text-align: right; display: flex; justify-content: flex-end; align-items: center; gap: 6px;">
+                        
+                        
+                            
+                                <a href="/rom?id=9100003" class="magnet-link-btn" data-rom-id="9100003" data-m="4" draggable="false" title="Download this file">&#129522;</a>
+                            
+                        
+                    </span>
+                </div>`
+
+// minervaROMJSON is /rom?id=N&format=json as Minerva answers it, recorded
+// alongside the listing above. The magnet names the shared Minerva_Myrient
+// torrent and selects the one file with so=. The infohash is a placeholder and
+// the tracker list is cut to one.
+const minervaROMJSON = `{"id": %s, "name": "007 - Agent Under Fire (USA).zip", "fullPath": "./Redump/Nintendo - GameCube - NKit RVZ [zstd-19-128k]/007 - Agent Under Fire (USA).zip", "size": 1191182336, "console": "Nintendo GameCube - NKit RVZ [zstd-19-128k]", "manufacturer": "Nintendo", "group": "Redump", "region": "USA", "magnet": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Minerva_Myrient&so=%s&tr=udp%%3A%%2F%%2Ftracker.opentrackr.org%%3A1337%%2Fannounce", "personalised": false, "torrentUrl": null, "datUrl": null, "cover": null}`
+
+// newMinervaROMServer serves minervaROMButtonListing as the browse page and
+// minervaROMJSON from the ROM endpoint, counting ROM lookups by id. romStatus
+// other than 200 makes every lookup fail.
+func newMinervaROMServer(t *testing.T, romStatus int) (*httptest.Server, func() map[string]int) {
+	t.Helper()
+	var mu sync.Mutex
+	lookups := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/browse/"):
+			_, _ = w.Write([]byte(minervaROMButtonListing))
+		case r.URL.Path == "/rom":
+			id := r.URL.Query().Get("id")
+			if r.URL.Query().Get("format") != "json" {
+				t.Errorf("ROM lookup %q did not ask for JSON", r.URL.RequestURI())
+			}
+			mu.Lock()
+			lookups[id]++
+			mu.Unlock()
+			if romStatus != http.StatusOK {
+				w.WriteHeader(romStatus)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = fmt.Fprintf(w, minervaROMJSON, id, strings.TrimPrefix(id, "910000"))
+		default:
+			t.Errorf("unexpected request %q", r.URL.RequestURI())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() map[string]int {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make(map[string]int, len(lookups))
+		for k, v := range lookups {
+			out[k] = v
+		}
+		return out
+	}
+}
+
+// Minerva's listing stopped carrying magnets (issue #74). Every result came back
+// with an empty magnet, and grabbing one failed with "no download URL".
+func TestSearchMinerva_ResolvesMagnetFromROMEndpoint(t *testing.T) {
+	ClearMinervaCache()
+	t.Cleanup(func() {
+		ClearMinervaCache()
+		RecordSearchSuccess("minerva")
+	})
+	srv, lookups := newMinervaROMServer(t, http.StatusOK)
+	reg := minervaTestRegistry(t, srv.URL+"/")
+	reg.Minerva.PlatformPaths["ngc"] = "Redump/Nintendo - GameCube - NKit RVZ [zstd-19-128k]/"
+
+	results := SearchMinerva(reg, "007 Agent Under Fire", "ngc")
+	if len(results) != 2 {
+		t.Fatalf("got %d results, want 2 (Germany dump dropped)", len(results))
+	}
+	for _, r := range results {
+		if !strings.HasPrefix(r.MagnetURL, "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Minerva_Myrient&so=") {
+			t.Errorf("%s: magnet = %q, want the ROM endpoint's magnet", r.Title, r.MagnetURL)
+		}
+		if r.InfoHash != "0123456789abcdef0123456789abcdef01234567" {
+			t.Errorf("%s: infohash = %q", r.Title, r.InfoHash)
+		}
+		if !IsMinervaArchiveDownload(r.Indexer, r.MagnetURL, "") {
+			t.Errorf("%s: should still take the archive file-selection path", r.Title)
+		}
+	}
+	wantSO := map[string]string{
+		"007 - Agent Under Fire (Europe).zip": "&so=2&",
+		"007 - Agent Under Fire (USA).zip":    "&so=3&",
+	}
+	for _, r := range results {
+		if !strings.Contains(r.MagnetURL, wantSO[r.Title]) {
+			t.Errorf("%s: magnet %q does not select its own file (%s)", r.Title, r.MagnetURL, wantSO[r.Title])
+		}
+	}
+	if got := lookups(); got["9100002"] != 1 || got["9100003"] != 1 || got["9100001"] != 0 {
+		t.Errorf("ROM lookups = %v, want one each for the two matches and none for the filtered dump", got)
+	}
+
+	_ = SearchMinerva(reg, "007 Agent Under Fire", "ngc")
+	if got := lookups(); got["9100002"] != 1 || got["9100003"] != 1 {
+		t.Errorf("ROM lookups after a repeat search = %v, want the cached magnets reused", got)
+	}
+}
+
+func TestSearchMinerva_ROMLookupFailure(t *testing.T) {
+	ClearMinervaCache()
+	t.Cleanup(func() {
+		ClearMinervaCache()
+		RecordSearchSuccess("minerva")
+	})
+	srv, _ := newMinervaROMServer(t, http.StatusTooManyRequests)
+	reg := minervaTestRegistry(t, srv.URL+"/")
+	reg.Minerva.PlatformPaths["ngc"] = "Redump/Nintendo - GameCube - NKit RVZ [zstd-19-128k]/"
+
+	if results := SearchMinerva(reg, "007 Agent Under Fire", "ngc"); len(results) != 0 {
+		t.Errorf("got %d results with no magnet to grab, want none", len(results))
+	}
+	if h := GetSourceHealth("minerva"); h == nil || !strings.Contains(h.LastError, "429") {
+		t.Errorf("health = %+v, want the failed lookup recorded", h)
 	}
 }

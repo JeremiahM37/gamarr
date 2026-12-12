@@ -130,7 +130,7 @@ func TestRegistryFlow(t *testing.T) {
 	t.Run("minerva hits reg.Minerva.BaseURL browse path", func(t *testing.T) {
 		ClearMinervaCache()
 		t.Cleanup(ClearMinervaCache)
-		srv := newRecordingServer(t, 200, `<div class="entry" data-name="game (usa).zip"><a href="/rom?id=42">Game (USA).zip</a></div>`)
+		srv := newRecordingServer(t, 200, `<div class="entry" data-name="game (usa).zip"><a href="/rom?id=42">Game (USA).zip</a><a onclick="downloadMagnet('magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=Minerva_Myrient')"></a></div>`)
 		reg, _ := sources.Default()
 		reg.Minerva.BaseURL = srv.URL + "/"
 		reg.Minerva.PlatformPaths = map[string]string{"nes": "No-Intro/Nintendo - Nintendo Entertainment System (Headered)/"}
@@ -148,7 +148,7 @@ func TestRegistryFlow(t *testing.T) {
 	t.Run("minerva GUID is built from reg.Minerva.BaseURL", func(t *testing.T) {
 		ClearMinervaCache()
 		t.Cleanup(ClearMinervaCache)
-		body := `<div class="entry" data-name="a game (usa).zip"><a href="/rom?id=42">A Game (USA).zip</a></div>`
+		body := `<div class="entry" data-name="a game (usa).zip"><a href="/rom?id=42">A Game (USA).zip</a><a onclick="downloadMagnet('magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=Minerva_Myrient')"></a></div>`
 		srv := newRecordingServer(t, 200, body)
 		reg, _ := sources.Default()
 		reg.Minerva.BaseURL = srv.URL + "/"

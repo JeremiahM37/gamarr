@@ -1,6 +1,7 @@
 package search
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
 	"io"
@@ -20,6 +21,9 @@ import (
 )
 
 const minervaCacheTTL = time.Hour
+
+// minervaROMWorkers bounds how many ROM lookups one search runs at once.
+const minervaROMWorkers = 4
 
 // magnetHashRe pulls the infohash out of a magnet:?xt=urn:btih:... link.
 var magnetHashRe = regexp.MustCompile(`(?i)urn:btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})`)
@@ -45,7 +49,10 @@ type minervaHit struct {
 var (
 	minervaCache     = make(map[string][]minervaHit)
 	minervaCacheTime = make(map[string]time.Time)
-	minervaCacheMu   sync.RWMutex
+	// minervaMagnets holds magnets read from the ROM endpoint, per platform
+	// slug and ROM id. A slug's set is dropped when its listing is refetched.
+	minervaMagnets = make(map[string]map[int64]string)
+	minervaCacheMu sync.RWMutex
 )
 
 // MinervaPlatformSlugs returns all slugs Minerva supports per the runtime
@@ -67,6 +74,7 @@ func ClearMinervaCache() {
 	defer minervaCacheMu.Unlock()
 	minervaCache = make(map[string][]minervaHit)
 	minervaCacheTime = make(map[string]time.Time)
+	minervaMagnets = make(map[string]map[int64]string)
 	slog.Info("Minerva directory cache cleared")
 }
 
@@ -101,7 +109,7 @@ func SearchMinerva(reg *sources.Registry, query string, platformSlug string) []*
 	}
 
 	platName, isPC := minervaPlatformInfo(platformSlug, "")
-	var results []*models.SearchResult
+	var matched []minervaHit
 	for _, f := range files {
 		fWords := extractWords(f.Title)
 		overlap := countOverlap(qWords, fWords)
@@ -115,7 +123,20 @@ func SearchMinerva(reg *sources.Registry, query string, platformSlug string) []*
 		if nonEnglishRegionRe.MatchString(f.Title) && !englishRegionRe.MatchString(f.Title) {
 			continue
 		}
+		matched = append(matched, f)
+		if len(matched) >= 20 {
+			break
+		}
+	}
 
+	matched, err := resolveMinervaMagnets(reg.Minerva.BaseURL, platformSlug, matched)
+	if err != nil && len(matched) == 0 {
+		RecordSearchFail("minerva", err.Error())
+		return nil
+	}
+
+	var results []*models.SearchResult
+	for _, f := range matched {
 		results = append(results, &models.SearchResult{
 			Title:          f.Title,
 			Size:           f.Size,
@@ -131,9 +152,6 @@ func SearchMinerva(reg *sources.Registry, query string, platformSlug string) []*
 			SafetyScore:    95,
 			SafetyWarnings: []string{},
 		})
-		if len(results) >= 20 {
-			break
-		}
 	}
 
 	if len(results) > 0 {
@@ -159,9 +177,7 @@ func getMinervaListing(reg *sources.Registry, slug string) []minervaHit {
 		return nil
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSHandshakeTimeout = 30 * time.Second
-	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	client := minervaClient(30 * time.Second)
 	req, err := http.NewRequest("GET", listURL, nil)
 	if err != nil {
 		RecordSearchFail("minerva", err.Error())
@@ -197,9 +213,119 @@ func getMinervaListing(reg *sources.Registry, slug string) []minervaHit {
 	minervaCacheMu.Lock()
 	minervaCache[slug] = entries
 	minervaCacheTime[slug] = time.Now()
+	delete(minervaMagnets, slug)
 	minervaCacheMu.Unlock()
 	slog.Info("Minerva cached files", "slug", slug, "count", len(entries))
 	return entries
+}
+
+func minervaClient(timeout time.Duration) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSHandshakeTimeout = 30 * time.Second
+	return &http.Client{Timeout: timeout, Transport: transport}
+}
+
+// resolveMinervaMagnets fills in the magnet of each hit the listing left
+// without one, and drops the hits it could not resolve: a result with no magnet
+// only fails later, when it is grabbed, with "no download URL". The error is
+// the last lookup failure, if any.
+//
+// The browse listing used to carry each file's magnet inline, in a
+// downloadMagnet('magnet:...') call. Its buttons now name only the ROM id,
+// and the page asks /rom?id=N&format=json for the magnet when one is clicked.
+// That magnet is the same shared Minerva_Myrient torrent, with so= naming the
+// one file, so the archive file-selection path still applies.
+func resolveMinervaMagnets(base, slug string, hits []minervaHit) ([]minervaHit, error) {
+	var pending []int
+	minervaCacheMu.RLock()
+	for i := range hits {
+		if hits[i].Magnet != "" {
+			continue
+		}
+		if m, ok := minervaMagnets[slug][hits[i].ID]; ok {
+			hits[i].Magnet = m
+			continue
+		}
+		pending = append(pending, i)
+	}
+	minervaCacheMu.RUnlock()
+
+	var lastErr error
+	if len(pending) > 0 {
+		client := minervaClient(15 * time.Second)
+		errs := make([]error, len(hits))
+		sem := make(chan struct{}, minervaROMWorkers)
+		var wg sync.WaitGroup
+		for _, i := range pending {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				hits[i].Magnet, errs[i] = fetchMinervaMagnet(client, base, hits[i].ID)
+			}(i)
+		}
+		wg.Wait()
+
+		failed := 0
+		minervaCacheMu.Lock()
+		for _, i := range pending {
+			if errs[i] != nil {
+				failed++
+				lastErr = errs[i]
+				continue
+			}
+			if minervaMagnets[slug] == nil {
+				minervaMagnets[slug] = make(map[int64]string)
+			}
+			minervaMagnets[slug][hits[i].ID] = hits[i].Magnet
+		}
+		minervaCacheMu.Unlock()
+		if failed > 0 {
+			slog.Warn("Minerva magnet lookups failed", "slug", slug, "failed", failed, "of", len(pending), "error", lastErr)
+		}
+	}
+
+	resolved := hits[:0]
+	for _, h := range hits {
+		if h.Magnet != "" {
+			resolved = append(resolved, h)
+		}
+	}
+	return resolved, lastErr
+}
+
+// fetchMinervaMagnet reads one file's magnet from Minerva's ROM endpoint.
+func fetchMinervaMagnet(client *http.Client, base string, id int64) (string, error) {
+	romURL := minervaGUID(base, id)
+	if romURL == "" {
+		return "", fmt.Errorf("ROM id %d is not valid", id)
+	}
+	req, err := http.NewRequest("GET", romURL+"&format=json", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Gamarr/1.0")
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("ROM %d lookup: HTTP %d", id, resp.StatusCode)
+	}
+	const maxROMSize = 1 << 20 // 1 MiB; a real answer is about 2 KiB
+	var rom struct {
+		Magnet string `json:"magnet"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxROMSize)).Decode(&rom); err != nil {
+		return "", fmt.Errorf("ROM %d lookup: %w", id, err)
+	}
+	if !strings.HasPrefix(rom.Magnet, "magnet:?") || minervaInfoHash(rom.Magnet) == "" {
+		return "", fmt.Errorf("ROM %d lookup: no magnet in the answer", id)
+	}
+	return rom.Magnet, nil
 }
 
 func parseMinervaListing(body, platformPath string) []minervaHit {
