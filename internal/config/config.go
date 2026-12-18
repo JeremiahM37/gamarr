@@ -66,6 +66,12 @@ type Config struct {
 
 	// Experimental
 	ExtractArchives bool
+	// ExtractExtensions lists the archive types extraction opens, lower-case
+	// with the dot. Leaving .zip out keeps zipped ROMs zipped for emulators
+	// that read them as they are.
+	ExtractExtensions []string
+	// ExtractDeleteArchive removes an archive once its contents are in place.
+	ExtractDeleteArchive bool
 
 	// AI Monitor
 	AIMonitorEnabled  bool
@@ -209,7 +215,9 @@ func Load() *Config {
 		VaultArchiveEnabled: envBool("VAULT_ARCHIVE_ENABLED", false),
 		HacksSuffixRouting:  envBool("HACKS_SUFFIX_ROUTING", false),
 
-		ExtractArchives: envBool("EXTRACT_ARCHIVES", false),
+		ExtractArchives:      envBool("EXTRACT_ARCHIVES", false),
+		ExtractExtensions:    envExtensions("EXTRACT_EXTENSIONS", []string{".zip", ".7z", ".rar"}),
+		ExtractDeleteArchive: envBool("EXTRACT_DELETE_ARCHIVE", false),
 
 		AIMonitorEnabled:  envBool("AI_MONITOR_ENABLED", false),
 		AIProvider:        envStr("AI_PROVIDER", "ollama"),
@@ -412,6 +420,26 @@ func envBool(key string, fallback bool) bool {
 		return fallback
 	}
 	return s == "true" || s == "1" || s == "yes"
+}
+
+// envExtensions reads a comma-separated list of file extensions ("7z,rar" or
+// ".7z, .RAR") as lower-case extensions with the dot.
+func envExtensions(key string, fallback []string) []string {
+	s := os.Getenv(key)
+	if s == "" {
+		return fallback
+	}
+	var result []string
+	for _, p := range strings.Split(s, ",") {
+		p = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p), "."))
+		if p != "" {
+			result = append(result, "."+p)
+		}
+	}
+	if len(result) == 0 {
+		return fallback
+	}
+	return result
 }
 
 func envIntSlice(key string, fallback []int) []int {

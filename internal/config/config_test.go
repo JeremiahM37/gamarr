@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -343,5 +344,27 @@ func TestLoad_QBAPIKeyIsTrimmed(t *testing.T) {
 		if got := Load().QBAPIKey; got != "" {
 			t.Errorf("whitespace-only QB_API_KEY=%q loaded as %q, want empty", blank, got)
 		}
+	}
+}
+
+func TestLoad_ExtractOptions(t *testing.T) {
+	t.Setenv("EXTRACT_EXTENSIONS", "")
+	t.Setenv("EXTRACT_DELETE_ARCHIVE", "")
+	cfg := Load()
+	if got := strings.Join(cfg.ExtractExtensions, ","); got != ".zip,.7z,.rar" {
+		t.Errorf("default ExtractExtensions = %q", got)
+	}
+	if cfg.ExtractDeleteArchive {
+		t.Error("EXTRACT_DELETE_ARCHIVE should default to false")
+	}
+
+	t.Setenv("EXTRACT_EXTENSIONS", " 7z, .RAR ,,")
+	t.Setenv("EXTRACT_DELETE_ARCHIVE", "true")
+	cfg = Load()
+	if got := strings.Join(cfg.ExtractExtensions, ","); got != ".7z,.rar" {
+		t.Errorf("ExtractExtensions = %q, want .7z,.rar", got)
+	}
+	if !cfg.ExtractDeleteArchive {
+		t.Error("EXTRACT_DELETE_ARCHIVE=true not read")
 	}
 }

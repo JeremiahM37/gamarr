@@ -427,14 +427,16 @@ func (m *Manager) completeNZBOrganize(jobID, dest, title, platf, platSlug string
 		label = fmt.Sprintf("RomM (%s)", platf)
 	}
 	m.jobs.UpdateMulti(jobID, jobCompleted(importDetail(mode, label)))
-	writeMetadataSidecar(dest, title, platf, platSlug, isPC, "nzb")
-	m.TrackInLibrary(title, platf, platSlug, isPC, dest, 0, "nzb", sourceClient, "nzb:"+dest)
-	m.jobs.LogActivity("download_completed", title, fmt.Sprintf("NZB to %s", label), jobID, nil)
-
-	// Also extract archives for ROMs if enabled
+	// ROM archives are extracted before the import is recorded: an archive
+	// that extraction deletes is replaced by its contents, and the library
+	// entry names those.
+	libPath := dest
 	if !isPC && platSlug != "" {
-		m.maybeExtractArchives(jobID, dest)
+		libPath = m.maybeExtractArchives(jobID, dest)
 	}
+	writeMetadataSidecar(libPath, title, platf, platSlug, isPC, "nzb")
+	m.TrackInLibrary(title, platf, platSlug, isPC, libPath, 0, "nzb", sourceClient, "nzb:"+dest)
+	m.jobs.LogActivity("download_completed", title, fmt.Sprintf("NZB to %s", label), jobID, nil)
 }
 
 // RetryJob re-runs a failed import on its existing job row.
