@@ -419,7 +419,9 @@ Configure either SABnzbd or NZBGet for NZB downloads. If both are configured, SA
 | `IMPORT_MODE` | `move` | How finished torrents enter the library: `move`, `hardlink`, `symlink`, `copy` (see [Import modes](#import-modes)) |
 | `IMPORT_HARDLINK_FALLBACK` | `error` | What a hardlink import does when source and library are on different filesystems: `error`, `copy`, `symlink`, `move` |
 | `REMOVE_TORRENT_AFTER_IMPORT` | `false` | Remove the torrent from the client once imported (never deletes the data under a source-preserving mode) |
-| `EXTRACT_ARCHIVES` | `false` | Auto-extract downloaded archives |
+| `EXTRACT_ARCHIVES` | `false` | Extract the archives a ROM import brings in. Only that import's own files are opened; the contents appear beside the archive in `<name>.extracted/` once complete, with any symlinks dropped |
+| `EXTRACT_EXTENSIONS` | `zip,7z,rar` | Archive types extraction opens. Leave `zip` out to keep zipped ROMs zipped for emulators that read them as they are |
+| `EXTRACT_DELETE_ARCHIVE` | `false` | Delete an archive once its contents are in place. The contents then take the archive's name (`Game (USA).7z` becomes the folder `Game (USA)`) |
 | `VAULT_ARCHIVE_ENABLED` | `false` | Write each PC game into the vault as a single tar so GameVault indexes it as one game |
 | `FILE_LIST_SCAN_ENABLED` | `true` | Block a download whose file names carry a dangerous extension. Set `false` if your sources legitimately ship `.bat`/`.cmd` next to the payload |
 | `MAX_RETRIES` | `2` | Download retry attempts |

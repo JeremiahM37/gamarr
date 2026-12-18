@@ -13,7 +13,6 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -1329,13 +1328,13 @@ func (m *Manager) organizeGame(jobID string, torrent *qbit.Torrent, platf, platS
 			return transient
 		}
 		m.jobs.UpdateMulti(jobID, jobCompleted(importDetail(mode, fmt.Sprintf("RomM (%s)", platf))))
-		writeMetadataSidecar(dest, importName, platf, platSlug, isPC, "torrent")
-		m.TrackInLibrary(importName, platf, platSlug, isPC, dest, 0, "torrent", "prowlarr", "torrent:"+torrentHash)
+		// Extraction runs before the import is recorded: an archive it deletes
+		// is replaced by its contents, and the library entry names those.
+		libPath := m.maybeExtractArchives(jobID, dest)
+		writeMetadataSidecar(libPath, importName, platf, platSlug, isPC, "torrent")
+		m.TrackInLibrary(importName, platf, platSlug, isPC, libPath, 0, "torrent", "prowlarr", "torrent:"+torrentHash)
 		m.jobs.LogActivity("download_completed", importName, fmt.Sprintf("Organized to %s", platf), jobID, nil)
-		slog.Info("ROM organized", "name", sanitizeLog(importName), "dest", sanitizeLog(dest))
-
-		// Experimental: extract archives
-		m.maybeExtractArchives(jobID, dest)
+		slog.Info("ROM organized", "name", sanitizeLog(importName), "dest", sanitizeLog(libPath))
 	} else {
 		m.jobs.UpdateMulti(jobID, jobCompleted("Downloaded (unknown platform, left in staging)"))
 		slog.Warn("no platform slug, left in downloads", "name", torrentName)
@@ -2509,11 +2508,11 @@ func (m *Manager) organizeDDLFile(jobID, fp, title, platf, platSlug string, isPC
 			return
 		}
 		m.jobs.UpdateMulti(jobID, jobCompleted(fmt.Sprintf("Moved to RomM (%s)", platf)))
-		writeMetadataSidecar(dest, title, platf, platSlug, isPC, "ddl")
-		m.TrackInLibrary(title, platf, platSlug, isPC, dest, 0, "ddl", "ddl", "ddl:"+dest)
+		libPath := m.maybeExtractArchives(jobID, dest)
+		writeMetadataSidecar(libPath, title, platf, platSlug, isPC, "ddl")
+		m.TrackInLibrary(title, platf, platSlug, isPC, libPath, 0, "ddl", "ddl", "ddl:"+dest)
 		m.jobs.LogActivity("download_completed", title, fmt.Sprintf("DDL to %s", platf), jobID, nil)
-		slog.Info("DDL ROM organized", "file", sanitizeLog(filename), "dest", sanitizeLog(dest))
-		m.maybeExtractArchives(jobID, dest)
+		slog.Info("DDL ROM organized", "file", sanitizeLog(filename), "dest", sanitizeLog(libPath))
 	} else {
 		slog.Warn("no platform detected, left in staging", "title", sanitizeLog(title), "path", sanitizeLog(fp))
 		m.jobs.UpdateMulti(jobID, jobCompleted("Downloaded (unknown platform, left in staging)"))
@@ -2693,73 +2692,6 @@ func (m *Manager) RecoverOrphanedTorrents() {
 		}
 	}
 	m.RecoverActiveTorrentJobs()
-}
-
-func (m *Manager) maybeExtractArchives(jobID, dest string) {
-	settings := m.LoadSettings()
-	if !settings.ExtractArchives {
-		return
-	}
-	target := dest
-	fi, err := os.Stat(dest)
-	if err != nil {
-		return
-	}
-	if !fi.IsDir() {
-		target = filepath.Dir(dest)
-	}
-	extracted := extractArchives(target)
-	if len(extracted) > 0 {
-		job, ok := m.jobs.Get(jobID)
-		if ok {
-			detail, _ := job["detail"].(string)
-			m.jobs.Update(jobID, "detail", fmt.Sprintf("%s (extracted %d archive(s))", detail, len(extracted)))
-		}
-		slog.Info("extracted archives", "count", len(extracted))
-	}
-}
-
-func extractArchives(directory string) []string {
-	var extracted []string
-	patterns := []string{"*.rar", "*.RAR", "*.zip", "*.ZIP", "*.7z"}
-	for _, pattern := range patterns {
-		matches, _ := filepath.Glob(filepath.Join(directory, pattern))
-		for _, archive := range matches {
-			extractDir := archive + ".extracted"
-			if pathExists(extractDir) {
-				continue
-			}
-			os.MkdirAll(extractDir, 0755)
-			ext := strings.ToLower(filepath.Ext(archive))
-
-			var cmd *exec.Cmd
-			if ext == ".rar" {
-				cmd = exec.Command("unrar", "x", "-o+", "-y", archive, extractDir+"/")
-			} else {
-				cmd = exec.Command("7z", "x", fmt.Sprintf("-o%s", extractDir), "-y", archive)
-			}
-			if err := cmd.Run(); err != nil {
-				slog.Warn("extraction failed", "archive", sanitizeLog(filepath.Base(archive)), "error", err)
-				os.RemoveAll(extractDir)
-				continue
-			}
-			extracted = append(extracted, archive)
-			slog.Info("extracted archive", "name", sanitizeLog(filepath.Base(archive)))
-		}
-	}
-
-	// Recurse into subdirectories
-	entries, _ := os.ReadDir(directory)
-	for _, e := range entries {
-		if e.IsDir() && !strings.HasSuffix(e.Name(), ".extracted") {
-			sub, err := safeChild(directory, e.Name())
-			if err != nil {
-				continue
-			}
-			extracted = append(extracted, extractArchives(sub)...)
-		}
-	}
-	return extracted
 }
 
 func writeMetadataSidecar(destPath, title, platf, platSlug string, isPC bool, sourceType string, extras ...map[string]interface{}) {
