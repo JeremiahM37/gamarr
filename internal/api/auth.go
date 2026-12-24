@@ -121,6 +121,32 @@ func (s *SessionStore) Delete(token string) {
 	s.mu.Unlock()
 }
 
+// DeleteForUser revokes every session and pending TOTP login of a user, so
+// access ends when the account is deleted, demoted or given a new password.
+// The session named keep, if any, stays signed in.
+func (s *SessionStore) DeleteForUser(userID int64, keep string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for token, data := range s.sessions {
+		if data.UserID == userID && (keep == "" || token != keep) {
+			delete(s.sessions, token)
+		}
+	}
+	for token, data := range s.pending {
+		if data.UserID == userID {
+			delete(s.pending, token)
+		}
+	}
+}
+
+// sessionToken returns the request's session cookie, or "" without one.
+func sessionToken(r *http.Request) string {
+	if cookie, err := r.Cookie("gamarr_session"); err == nil {
+		return cookie.Value
+	}
+	return ""
+}
+
 // CreatePending creates a TOTP-pending session token (5-minute expiry).
 func (s *SessionStore) CreatePending(userID int64, username, role string) string {
 	b := make([]byte, 32)
@@ -404,7 +430,9 @@ func handleLogin(cfg *config.Config, database *db.JobStore, sessions *SessionSto
 			return
 		}
 
-		if req.Username != cfg.AuthUsername || req.Password != cfg.AuthPassword {
+		userOK := subtle.ConstantTimeCompare([]byte(req.Username), []byte(cfg.AuthUsername))
+		passOK := subtle.ConstantTimeCompare([]byte(req.Password), []byte(cfg.AuthPassword))
+		if userOK&passOK != 1 {
 			writeJSON(w, http.StatusUnauthorized, map[string]interface{}{
 				"success": false,
 				"error":   "Invalid credentials",
@@ -543,6 +571,8 @@ func handleRegister(cfg *config.Config, database *db.JobStore, sessions *Session
 
 		// If first user, auto-login.
 		if isFirstUser {
+			// AUTH_USERNAME stops working now; so do sessions opened with it.
+			sessions.DeleteForUser(0, "")
 			database.UpdateLastLogin(id)
 			token := sessions.Create(id, req.Username, role)
 			http.SetCookie(w, &http.Cookie{
@@ -754,7 +784,7 @@ func handleListUsers(database *db.JobStore) http.HandlerFunc {
 }
 
 // handleUpdateUser handles PATCH /api/users/{id} — admin only.
-func handleUpdateUser(database *db.JobStore) http.HandlerFunc {
+func handleUpdateUser(database *db.JobStore, sessions *SessionStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		idStr := chi.URLParam(r, "id")
 		id, err := strconv.ParseInt(idStr, 10, 64)
@@ -795,6 +825,10 @@ func handleUpdateUser(database *db.JobStore) http.HandlerFunc {
 				})
 				return
 			}
+			// A session keeps the role it was opened with.
+			if req.Role != user.Role {
+				sessions.DeleteForUser(id, "")
+			}
 		}
 
 		if req.Password != "" {
@@ -813,6 +847,7 @@ func handleUpdateUser(database *db.JobStore) http.HandlerFunc {
 				})
 				return
 			}
+			sessions.DeleteForUser(id, sessionToken(r))
 		}
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})
@@ -820,7 +855,7 @@ func handleUpdateUser(database *db.JobStore) http.HandlerFunc {
 }
 
 // handleDeleteUser handles DELETE /api/users/{id} — admin only.
-func handleDeleteUser(database *db.JobStore) http.HandlerFunc {
+func handleDeleteUser(database *db.JobStore, sessions *SessionStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		idStr := chi.URLParam(r, "id")
 		id, err := strconv.ParseInt(idStr, 10, 64)
@@ -850,6 +885,7 @@ func handleDeleteUser(database *db.JobStore) http.HandlerFunc {
 			})
 			return
 		}
+		sessions.DeleteForUser(id, "")
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})
 	}

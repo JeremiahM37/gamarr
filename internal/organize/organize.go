@@ -101,6 +101,11 @@ func (p *Pipeline) organizePC(sourcePath string) (string, error) {
 func (p *Pipeline) organizeROM(sourcePath, platformSlug string) (string, error) {
 	baseName := filepath.Base(sourcePath)
 	folder := gplatform.LibraryFolder(platformSlug, p.cfg.HacksSuffixRouting, baseName)
+	// The slug comes from the import request; keep it a single component so it
+	// cannot escape the ROM library.
+	if !isPathComponent(folder) {
+		return sourcePath, fmt.Errorf("invalid platform folder %q", folder)
+	}
 	destDir := filepath.Join(p.cfg.GamesRomsPath, folder)
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		return sourcePath, err
@@ -249,6 +254,12 @@ func (p *Pipeline) importContent(src, dest string) error {
 		Mode:             mode,
 		HardlinkFallback: p.cfg.ImportHardlinkFallback,
 	})
+}
+
+// isPathComponent reports whether name is one plain file or folder name. A
+// backslash is refused as well, since it separates paths on Windows.
+func isPathComponent(name string) bool {
+	return name != "." && filepath.IsLocal(name) && !strings.ContainsAny(name, `/\`)
 }
 
 func pathExists(p string) bool {

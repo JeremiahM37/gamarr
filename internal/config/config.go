@@ -133,6 +133,9 @@ type Config struct {
 	AuthUsername string
 	AuthPassword string
 	APIKey       string
+	// TrustedProxies lists the reverse proxies (IPs or CIDRs) whose
+	// X-Forwarded-For is believed when counting login attempts.
+	TrustedProxies []string
 
 	// OIDC / SSO
 	OIDCEnabled         bool
@@ -260,9 +263,10 @@ func Load() *Config {
 		SchedulerAutoDownload:  envBool("SCHEDULER_AUTO_DOWNLOAD", true),
 		SchedulerMinScore:      envInt("SCHEDULER_MIN_SCORE", 70),
 
-		AuthUsername: envStr("AUTH_USERNAME", ""),
-		AuthPassword: envStr("AUTH_PASSWORD", ""),
-		APIKey:       envStr("API_KEY", ""),
+		AuthUsername:   envStr("AUTH_USERNAME", ""),
+		AuthPassword:   envStr("AUTH_PASSWORD", ""),
+		APIKey:         envStr("API_KEY", ""),
+		TrustedProxies: strings.Split(envStr("GAMARR_TRUSTED_PROXIES", ""), ","),
 
 		OIDCEnabled:         envBool("OIDC_ENABLED", false),
 		OIDCProviderName:    envStr("OIDC_PROVIDER_NAME", "SSO"),

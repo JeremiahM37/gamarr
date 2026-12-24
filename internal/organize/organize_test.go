@@ -477,3 +477,23 @@ func TestOrganizeROMHacksRouting(t *testing.T) {
 		}
 	}
 }
+
+func TestOrganizeROMKeepsPlatformFolderInsideLibrary(t *testing.T) {
+	for _, slug := range []string{"../escaped", "..", ".", "snes/../../escaped", "snes/sub", `..\escaped`, "/escaped"} {
+		t.Run(slug, func(t *testing.T) {
+			p, _, roms := newTestPipeline(t)
+			src := filepath.Join(t.TempDir(), "game.nes")
+			writeFile(t, src, "rom")
+
+			if dest, err := p.OrganizeGame(src, "test", slug, false); err == nil {
+				t.Errorf("imported to %s, want an error", dest)
+			}
+			if _, err := os.Stat(src); err != nil {
+				t.Errorf("source was moved: %v", err)
+			}
+			if entries, _ := os.ReadDir(filepath.Dir(roms)); len(entries) != 0 {
+				t.Errorf("created %v", entries)
+			}
+		})
+	}
+}

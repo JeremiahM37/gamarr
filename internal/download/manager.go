@@ -668,6 +668,26 @@ func (m *Manager) DownloadDDL(url, vimmID, title, platf, platSlug string, isPC b
 	return jobID
 }
 
+// ErrTorrentNotFound is returned for a torrent that is not one of Gamarr's.
+var ErrTorrentNotFound = errors.New("torrent not found")
+
+// DeleteTorrent removes one of Gamarr's own torrents from qBittorrent, with its
+// files. Anything outside the configured category is refused: qBittorrent may be
+// shared with other apps, and it reads "all" or a "|"-separated list in place
+// of a hash.
+func (m *Manager) DeleteTorrent(hash string) (bool, error) {
+	torrents, err := m.qb.GetTorrents(m.cfg.QBCategory)
+	if err != nil {
+		return false, fmt.Errorf("cannot read the download client: %w", err)
+	}
+	for _, t := range torrents {
+		if t.Hash != "" && strings.EqualFold(t.Hash, hash) {
+			return m.qb.DeleteTorrent(t.Hash, true), nil
+		}
+	}
+	return false, ErrTorrentNotFound
+}
+
 // OrganizeTorrent manually triggers organize for a completed torrent.
 func (m *Manager) OrganizeTorrent(hash, platf, platSlug string, isPC bool) (string, error) {
 	torrents, err := m.qb.GetTorrents(m.cfg.QBCategory)
