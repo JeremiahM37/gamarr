@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,7 +62,9 @@ func NewRouter(cfg *config.Config, mgr *download.Manager, mon *monitor.GamarrMon
 		"download": 60,
 		"api":      300,
 		"default":  600,
+		"peer":     3000,
 	})
+	proxies := parseTrustedProxies(cfg.TrustedProxies)
 
 	r := chi.NewRouter()
 
@@ -70,7 +73,7 @@ func NewRouter(cfg *config.Config, mgr *download.Manager, mon *monitor.GamarrMon
 	r.Use(func(next http.Handler) http.Handler { return requestSizeLimitMiddleware(next) })
 	r.Use(func(next http.Handler) http.Handler { return securityHeadersMiddleware(next) })
 	r.Use(corsMiddleware)
-	r.Use(func(next http.Handler) http.Handler { return rateLimitMiddleware(rl, next) })
+	r.Use(func(next http.Handler) http.Handler { return rateLimitMiddleware(rl, proxies, next) })
 	r.Use(func(next http.Handler) http.Handler { return authMiddleware(cfg, mgr.Jobs(), sessions, next) })
 
 	// UI
@@ -166,8 +169,8 @@ func NewRouter(cfg *config.Config, mgr *download.Manager, mon *monitor.GamarrMon
 	// Admin dashboard & user management
 	r.Get("/api/admin/dashboard", requireAdmin(s.handleAdminDashboard))
 	r.Get("/api/users", requireAdmin(handleListUsers(mgr.Jobs())))
-	r.Patch("/api/users/{id}", requireAdmin(handleUpdateUser(mgr.Jobs())))
-	r.Delete("/api/users/{id}", requireAdmin(handleDeleteUser(mgr.Jobs())))
+	r.Patch("/api/users/{id}", requireAdmin(handleUpdateUser(mgr.Jobs(), sessions)))
+	r.Delete("/api/users/{id}", requireAdmin(handleDeleteUser(mgr.Jobs(), sessions)))
 
 	// TOTP / 2FA
 	r.Post("/api/totp/setup", handleTOTPSetup(mgr.Jobs()))
@@ -195,11 +198,11 @@ func NewRouter(cfg *config.Config, mgr *download.Manager, mon *monitor.GamarrMon
 	r.Post("/api/notifications/{id}/read", s.handleMarkRead)
 	r.Post("/api/notifications/read-all", s.handleMarkAllRead)
 
-	// Webhooks
-	r.Get("/api/webhooks", s.handleGetWebhooks)
-	r.Post("/api/webhooks", s.handleAddWebhook)
-	r.Delete("/api/webhooks/{id}", s.handleDeleteWebhook)
-	r.Post("/api/webhooks/test", s.handleTestWebhook)
+	// Webhooks (admin only: URLs hold secrets, and the server calls them)
+	r.Get("/api/webhooks", requireAdmin(s.handleGetWebhooks))
+	r.Post("/api/webhooks", requireAdmin(s.handleAddWebhook))
+	r.Delete("/api/webhooks/{id}", requireAdmin(s.handleDeleteWebhook))
+	r.Post("/api/webhooks/test", requireAdmin(s.handleTestWebhook))
 
 	// Import/Export
 	r.Get("/api/export/library", s.handleExportLibrary)
@@ -241,9 +244,9 @@ func NewRouter(cfg *config.Config, mgr *download.Manager, mon *monitor.GamarrMon
 	r.Put("/api/release-profiles/{id}", s.handleUpdateReleaseProfile)
 	r.Delete("/api/release-profiles/{id}", s.handleDeleteReleaseProfile)
 
-	// Manual Import (scan + import files)
-	r.Post("/api/import/scan", s.handleScanImport)
-	r.Post("/api/import/files", s.handleImportFiles)
+	// Manual Import (admin only: lists and moves any path the server can read)
+	r.Post("/api/import/scan", requireAdmin(s.handleScanImport))
+	r.Post("/api/import/files", requireAdmin(s.handleImportFiles))
 
 	// Tags
 	r.Get("/api/tags", s.handleGetTags)
@@ -326,10 +329,8 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, v interface{}) bool 
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		host := r.Host
-
 		// Reflect origin only if it matches the Host header (same-origin protection).
-		if origin != "" && strings.Contains(origin, host) {
+		if origin != "" && originMatchesHost(origin, r.Host) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 		}
@@ -349,6 +350,14 @@ func corsMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// originMatchesHost reports whether an Origin header names the host the request
+// was sent to. The whole host must match: a substring test would also accept
+// gamarr.example.com.attacker.example.
+func originMatchesHost(origin, host string) bool {
+	u, err := url.Parse(origin)
+	return err == nil && u.Host != "" && strings.EqualFold(u.Host, host)
 }
 
 type statusWriter struct {
@@ -1085,7 +1094,11 @@ func (s *Server) handleDeleteTorrent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := chi.URLParam(r, "hash")
-	ok := s.mgr.QB().DeleteTorrent(hash, true)
+	ok, err := s.mgr.DeleteTorrent(hash)
+	if errors.Is(err, download.ErrTorrentNotFound) {
+		writeError(w, 404, "Torrent not found")
+		return
+	}
 	writeJSON(w, 200, map[string]interface{}{"success": ok})
 }
 

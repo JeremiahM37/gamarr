@@ -277,6 +277,7 @@ All configuration is via environment variables.
 | `AUTH_USERNAME` | | Admin username (enables auth when set) |
 | `AUTH_PASSWORD` | | Admin password |
 | `API_KEY` | | API key for programmatic access (`X-Api-Key` header or `?apikey=`) |
+| `GAMARR_TRUSTED_PROXIES` | | Comma-separated IPs/CIDRs of your reverse proxy, whose `X-Forwarded-For` tells visitors apart. Set it behind any proxy, or everyone behind it shares one login rate limit |
 
 Auth is off until one of `AUTH_USERNAME`/`AUTH_PASSWORD`, `API_KEY`, or a registered
 user exists. With any of them set, the UI shows a sign-in form on load.
@@ -285,6 +286,9 @@ On an instance that is already protected this way, creating the **first** user
 account requires credentials — an admin session or the API key. Only a wholly
 unconfigured instance can be claimed anonymously. To move from `AUTH_USERNAME`
 to multi-user accounts, sign in with the legacy password first, then register.
+
+Importing files already on the server (`/api/import/scan`, `/api/import/files`) and
+managing webhooks need an admin account.
 
 ### Sources Registry
 

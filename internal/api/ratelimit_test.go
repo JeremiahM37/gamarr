@@ -89,7 +89,7 @@ func TestRateLimitMiddleware(t *testing.T) {
 	})
 
 	t.Run("nil limiter passes through", func(t *testing.T) {
-		h := rateLimitMiddleware(nil, ok)
+		h := rateLimitMiddleware(nil, nil, ok)
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, httptest.NewRequest("GET", "/api/x", nil))
 		if rr.Code != 200 {
@@ -99,7 +99,7 @@ func TestRateLimitMiddleware(t *testing.T) {
 
 	t.Run("returns 429 with Retry-After when exceeded", func(t *testing.T) {
 		rl := NewRateLimiter(60, map[string]int{"api": 2, "default": 2})
-		h := rateLimitMiddleware(rl, ok)
+		h := rateLimitMiddleware(rl, nil, ok)
 
 		for i := 0; i < 2; i++ {
 			rr := httptest.NewRecorder()
@@ -125,7 +125,7 @@ func TestRateLimitMiddleware(t *testing.T) {
 
 	t.Run("health and metrics are exempt", func(t *testing.T) {
 		rl := NewRateLimiter(60, map[string]int{"api": 1, "default": 1})
-		h := rateLimitMiddleware(rl, ok)
+		h := rateLimitMiddleware(rl, nil, ok)
 		for _, path := range []string{"/api/health", "/api/health", "/metrics", "/metrics", "/health"} {
 			rr := httptest.NewRecorder()
 			h.ServeHTTP(rr, httptest.NewRequest("GET", path, nil))
@@ -137,7 +137,7 @@ func TestRateLimitMiddleware(t *testing.T) {
 
 	t.Run("X-Forwarded-For distinguishes clients", func(t *testing.T) {
 		rl := NewRateLimiter(60, map[string]int{"api": 1, "default": 1})
-		h := rateLimitMiddleware(rl, ok)
+		h := rateLimitMiddleware(rl, nil, ok)
 
 		req1 := httptest.NewRequest("GET", "/api/x", nil)
 		req1.Header.Set("X-Forwarded-For", "10.0.0.1")
