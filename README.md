@@ -287,7 +287,8 @@ account requires credentials — an admin session or the API key. Only a wholly
 unconfigured instance can be claimed anonymously. To move from `AUTH_USERNAME`
 to multi-user accounts, sign in with the legacy password first, then register.
 
-Importing files already on the server (`/api/import/scan`, `/api/import/files`) and
+Importing files already on the server (`/api/import/scan`, `/api/import/files`),
+retrying or cancelling jobs in bulk (`/api/admin/bulk/retry`, `/api/admin/bulk/cancel`) and
 managing webhooks need an admin account.
 
 ### Sources Registry
